@@ -66,6 +66,10 @@ std::int32_t physical_button(std::int32_t button, bool swapped) {
     return swapped && button < 2 ? 1 - button : button;
 }
 
+// Arayüzdeki pencere sınıfı (ui.rs) ile aynı olmalı.
+bool is_app_class(const wchar_t* name) { return lstrcmpW(name, L"UMTClickerWindow") == 0; }
+
+// Bu sürecin ya da programın diğer kopyasının penceresi.
 bool is_own_window(POINT point) {
     const HWND window = WindowFromPoint(point);
     if (window == nullptr) return false;
@@ -73,7 +77,9 @@ bool is_own_window(POINT point) {
     if ((GetWindowLongW(root, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0) return false;
     DWORD owner = 0;
     GetWindowThreadProcessId(root, &owner);
-    return owner == GetCurrentProcessId();
+    if (owner == GetCurrentProcessId()) return true;
+    wchar_t name[32]{};
+    return GetClassNameW(root, name, 32) != 0 && is_app_class(name);
 }
 
 class Engine {
@@ -82,7 +88,17 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    bool open() {
+    // `gate`: iki kopya tek imleci ve tek fare tuşunu paylaşır; taşıma, basma ve
+    // bırakma bu adlı kilit altında yapılır, yoksa tıklama sürüklemeye dönüşür.
+    bool open(const wchar_t* gate) {
+        gate_ = CreateMutexExW(nullptr, gate, 0, SYNCHRONIZE | MUTEX_MODIFY_STATE);
+        wchar_t waiting[96]{};
+        if (lstrlenW(gate) < 80) {
+            lstrcpyW(waiting, gate);
+            lstrcatW(waiting, L".waiting");
+            waiting_ = CreateEventExW(nullptr, waiting, 0, SYNCHRONIZE | EVENT_MODIFY_STATE);
+        }
+        // Açılamazsa (yönetici olan kopyanın nesnesi) sıraya girmeden tıklanır.
         wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                         TIMER_ALL_ACCESS);
@@ -104,6 +120,8 @@ public:
         }
         if (timer_ != nullptr) CloseHandle(timer_);
         if (wake_ != nullptr) CloseHandle(wake_);
+        if (gate_ != nullptr) CloseHandle(gate_);
+        if (waiting_ != nullptr) CloseHandle(waiting_);
     }
 
     void configure(const Config& config) {
@@ -209,6 +227,32 @@ private:
     // `false`: girdi gönderilemedi, motor durur.
     bool click(const Config& config, std::int64_t interval, std::uint32_t session,
                std::int64_t started) {
+        if (!enter(session)) return true;  // beklerken durduruldu
+        const bool ok = press(config, interval, session, started);
+        if (gate_ != nullptr) ReleaseMutex(gate_);
+        return ok;
+    }
+
+    bool enter(std::uint32_t session) {
+        if (gate_ == nullptr) return true;
+        // Bırakılmadan kapanan kopyanın kilidi de (WAIT_ABANDONED) alınmış sayılır.
+        const auto taken = [](DWORD r) { return r == WAIT_OBJECT_0 || r == WAIT_ABANDONED; };
+        DWORD result = WaitForSingleObject(gate_, 0);
+        while (!taken(result) && active(session)) {
+            if (waiting_ != nullptr) SetEvent(waiting_);
+            const HANDLE handles[] = {wake_, gate_};
+            result = WaitForMultipleObjects(2, handles, FALSE, 100);
+            if (result == WAIT_OBJECT_0) result = WAIT_TIMEOUT;  // uyandırıldı
+            else if (result == WAIT_OBJECT_0 + 1 || result == WAIT_ABANDONED_0 + 1)
+                result = WAIT_OBJECT_0;
+        }
+        if (!taken(result)) return false;
+        if (waiting_ != nullptr) ResetEvent(waiting_);
+        return true;
+    }
+
+    bool press(const Config& config, std::int64_t interval, std::uint32_t session,
+               std::int64_t started) {
         const std::int64_t length = hold_ticks(interval, config.duty);
         // Basış anında sayılır: durdurma hemen ardından okusa da eksik kalmaz.
         if (config.dry_run != 0) {
@@ -250,13 +294,15 @@ private:
     void hold(const Config& config, std::int64_t ticks, std::uint32_t session,
               std::int64_t started) {
         const std::int64_t watchdog = frequency() * kWatchdogMs / 1000;
-        const std::int64_t end = now_ticks() + ticks;
+        std::int64_t end = now_ticks() + ticks;
+        const std::int64_t shortest = now_ticks() + frequency() / 100;  // 10 ms
         while (active(session)) {
             const std::int64_t now = now_ticks();
             if (now >= end) return;
             if (released(config, now - started)) return;
             const std::int64_t step = end - now > watchdog ? now + watchdog : end;
-            wait_until(step);
+            // Diğer kopya sıra bekliyorsa uzun basış kısaltılır.
+            if (wait_until(step, waiting_) && end > shortest) end = shortest;
         }
     }
 
@@ -279,16 +325,19 @@ private:
         return false;
     }
 
-    // Zaman dolunca ya da `wake_` işaretlenince döner.
-    void wait_until(std::int64_t deadline) {
-        if (!arm(deadline - now_ticks())) return;
-        const HANDLE handles[] = {wake_, timer_};
-        WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    // Zaman dolunca, `wake_` ya da `extra` işaretlenince döner; `extra` ise `true`.
+    bool wait_until(std::int64_t deadline, HANDLE extra = nullptr) {
+        if (!arm(deadline - now_ticks())) return false;
+        const HANDLE handles[] = {wake_, timer_, extra};
+        return WaitForMultipleObjects(extra != nullptr ? 3 : 2, handles, FALSE, INFINITE) ==
+               WAIT_OBJECT_0 + 2;
     }
 
     HANDLE wake_ = nullptr;
     HANDLE timer_ = nullptr;
     HANDLE thread_ = nullptr;
+    HANDLE gate_ = nullptr;
+    HANDLE waiting_ = nullptr;
     SRWLOCK lock_ = SRWLOCK_INIT;
     Config config_{10.0, 0, 0, 0, 0, 0, 0, 10};
     DWORD pending_up_ = 0;  // yalnızca motor iş parçacığı
@@ -305,9 +354,9 @@ private:
 
 extern "C" {
 
-void* ac_create() {
+void* ac_create(const wchar_t* gate) {
     auto* engine = new (std::nothrow) Engine();
-    if (engine != nullptr && !engine->open()) {
+    if (engine != nullptr && !engine->open(gate)) {
         delete engine;
         return nullptr;
     }
@@ -329,6 +378,8 @@ void ac_stats(void* engine, Stats* out) { *out = static_cast<const Engine*>(engi
 std::int64_t ac_next_due(std::int64_t due, std::int64_t interval, std::int64_t now) {
     return next_due(due, interval, now);
 }
+
+std::int32_t ac_is_app_class(const wchar_t* name) { return is_app_class(name); }
 
 std::int32_t ac_physical_button(std::int32_t button, std::int32_t swapped) {
     return physical_button(button, swapped != 0);

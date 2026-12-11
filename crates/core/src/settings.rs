@@ -359,7 +359,8 @@ pub(crate) fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension("tmp");
+    // İki kopya aynı anda yazabilir; geçici ad sürece özeldir.
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     // Yoksa hata verir; asıl denetim `create_new`dadır.
     let _ = std::fs::remove_file(&temp);
     std::fs::File::create_new(&temp)?.write_all(contents.as_bytes())?;
@@ -566,7 +567,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let victim = dir.join("victim");
         std::fs::write(&victim, "keep").unwrap();
-        std::fs::hard_link(&victim, dir.join("a.tmp")).unwrap();
+        let planted = dir.join(format!("a.{}.tmp", std::process::id()));
+        std::fs::hard_link(&victim, planted).unwrap();
         save(&dir.join("a.ini"), &Settings::default()).unwrap();
         crate::stats::Stats::default()
             .save(&dir.join("a.txt"))

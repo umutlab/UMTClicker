@@ -3,6 +3,7 @@ use crate::controls::wide;
 use crate::draw::{Frame, Renderer};
 use crate::hooks::{self, Hooks, RawInput};
 use crate::indicator::Indicator;
+use crate::instance::{self, Slot};
 use crate::logic::{App, CaptureTarget, Outcome, goes_to_field, types_into_ui};
 use crate::paths;
 use crate::snow::Snow;
@@ -15,18 +16,15 @@ use crate::widgets::{
 };
 use ac_core::controller::{Action, Event};
 use ac_core::cps::{CpsError, parse_rate};
-use ac_core::settings::{Mode, Position, Settings, Unit, load, load_or_seed, save};
+use ac_core::settings::{Lang, Mode, Position, Settings, Unit, load, load_or_seed, save};
 use ac_core::stats::{Stats, day_number};
 use ac_core::update::{Release, UpdateState};
 use ac_engine::Engine;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT,
-    WPARAM,
-};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
@@ -35,7 +33,6 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -60,6 +57,8 @@ struct Ui {
     view: View,
     scene: Scene,
     path: PathBuf,
+    /// Diğer kopyanın ayar dosyası.
+    other_path: PathBuf,
     stats: Stats,
     stats_path: PathBuf,
     started: Option<Instant>,
@@ -760,14 +759,18 @@ impl Ui {
         let input = hooks::decode(value);
         let capturing = self.app.capture().is_some();
         let editing = self.view.editing.as_ref().map(|e| e.0);
-        // Penceremize yazılan tuş aynı anda kısayol sayılmasın.
-        if !capturing
-            && let RawInput::Down(binding) = input
-            && (types_into_ui(binding) || goes_to_field(binding, editing))
+        // Penceremize yazılan tuş aynı anda kısayol sayılmasın; diğer kopyaya
+        // yazılan da öyle.
+        if let RawInput::Down(binding) = input {
             // SAFETY: yalnızca bir pencere tutamacı okur.
-            && unsafe { GetForegroundWindow() } == self.window
-        {
-            return;
+            let front = unsafe { GetForegroundWindow() };
+            let ours = front == self.window;
+            if !capturing && ours && (types_into_ui(binding) || goes_to_field(binding, editing)) {
+                return;
+            }
+            if !ours && is_app_window(front) && types_into_ui(binding) {
+                return;
+            }
         }
         let outcome = self.app.input(input, cursor);
         if capturing || outcome != Outcome::default() {
@@ -778,6 +781,25 @@ impl Ui {
                 hooks.set_mouse(self.app.needs_mouse_hook());
             }
             hooks::watch(false, self.app.watched());
+        }
+        if capturing && self.app.capture().is_none() {
+            self.warn_shared_key();
+        }
+    }
+
+    /// Yeni atanan tuşu diğer kopya da kullanıyorsa söyler.
+    fn warn_shared_key(&mut self) {
+        let other = self.other_path.exists().then(|| load(&self.other_path).0);
+        let settings = self.settings();
+        if other.is_some_and(|other| instance::shares_key(&settings, &other)) {
+            self.view.field_error = Some(
+                match settings.lang {
+                    Lang::Tr => "Diğer UMTClicker kopyası da bu tuşu kullanıyor.",
+                    Lang::En => "The other UMTClicker copy uses this key too.",
+                }
+                .into(),
+            );
+            self.refresh();
         }
     }
 
@@ -1030,14 +1052,25 @@ fn settings_path() -> std::io::Result<PathBuf> {
     Ok(paths::settings_file(exe_dir, &app_data))
 }
 
-fn init() -> std::io::Result<HWND> {
-    let path = settings_path()?;
-    let stats_path = path.with_file_name("UMTClicker-stats.txt");
-    let updates_path = path.with_file_name("UMTClicker-update.txt");
+/// İlk kopyanın ayarı; kurulumdaki seçimler de ona uygulanır.
+fn first_settings(path: &Path) -> std::io::Result<(Settings, bool)> {
     let exe = std::env::current_exe()?;
-    let (settings, recovered) = match exe.parent().and_then(paths::seed_file) {
-        Some(seed) => load_or_seed(&path, &seed),
-        None => load(&path),
+    Ok(match exe.parent().and_then(paths::seed_file) {
+        Some(seed) => load_or_seed(path, &seed),
+        None => load(path),
+    })
+}
+
+fn init(slot: Slot) -> std::io::Result<HWND> {
+    let base = settings_path()?;
+    let path = slot.file(&base, ".ini");
+    let stats_path = slot.file(&base, "-stats.txt");
+    // Güncelleme denetimi ortaktır: günde bir kez, iki kopya için tek dosya.
+    let updates_path = base.with_file_name("UMTClicker-update.txt");
+    let (settings, recovered) = match slot {
+        Slot::First => first_settings(&path)?,
+        Slot::Second if path.exists() => first_settings(&path)?,
+        Slot::Second => (instance::second_defaults(first_settings(&base)?.0), false),
     };
     let engine = Engine::new()?;
     let renderer = Renderer::new().map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -1055,6 +1088,7 @@ fn init() -> std::io::Result<HWND> {
         renderer,
         view: View {
             range: 30,
+            second: slot == Slot::Second,
             ..View::default()
         },
         scene: Scene {
@@ -1062,6 +1096,7 @@ fn init() -> std::io::Result<HWND> {
             widgets: Vec::new(),
         },
         path,
+        other_path: slot.other().file(&base, ".ini"),
         stats: Stats::load(&stats_path),
         stats_path,
         started: None,
@@ -1082,6 +1117,11 @@ fn init() -> std::io::Result<HWND> {
         check: Check::default(),
     };
     ui.engine.configure(&ui.app.engine_config());
+    if slot == Slot::Second {
+        let title = wide("UMTClicker 2");
+        // SAFETY: kendi penceremiz, sıfır sonlu dizge.
+        unsafe { SetWindowTextW(window, title.as_ptr()) };
+    }
     // Ekranın ortasında aç.
     let (w, h) = ui.pixel_size();
     let work = work_area(window);
@@ -1100,27 +1140,19 @@ fn init() -> std::io::Result<HWND> {
     ui.update_pin();
     ui.apply(Outcome::default());
     ui.update_snow();
-    if settings.check_updates && ui.updates.checked_day != today() {
+    // Kendiliğinden denetimi yalnızca ilk kopya yapar; sonuç dosyası ortaktır.
+    if slot == Slot::First && settings.check_updates && ui.updates.checked_day != today() {
         ui.check_update();
     }
     UI.with(|slot| *slot.borrow_mut() = Some(ui));
     Ok(window)
 }
 
-/// Aynı oturumda tek kopya: iki kopya aynı kısayolla birlikte tıklardı.
-fn already_running() -> bool {
-    let name = wide("Local\\UMTClicker.instance");
-    // SAFETY: sıfır sonlu ad. Tutamaç bilerek kapatılmaz; süreçle birlikte ölür.
-    let (mutex, error) = unsafe {
-        let mutex = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        (mutex, GetLastError())
-    };
-    // Yönetici olarak açık kopya erişimi reddeder; o da çalışıyor demektir.
-    if mutex.is_null() {
-        error == ERROR_ACCESS_DENIED
-    } else {
-        error == ERROR_ALREADY_EXISTS
-    }
+fn is_app_window(window: HWND) -> bool {
+    let mut name = [0u16; 32];
+    // SAFETY: arabellek yazılabilir, uzunluğu doğru veriliyor.
+    let length = unsafe { GetClassNameW(window, name.as_mut_ptr(), name.len() as i32) };
+    String::from_utf16_lossy(&name[..length.max(0) as usize]) == "UMTClickerWindow"
 }
 
 fn show_existing() {
@@ -1139,11 +1171,11 @@ pub fn run() -> std::io::Result<()> {
     // Çalışırken yüklenen DLL'ler de yalnızca System32'den gelsin.
     // SAFETY: yalnızca bu sürecin arama yolunu daraltır.
     unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    if already_running() {
+    let Some(slot) = instance::claim() else {
         show_existing();
         return Ok(());
-    }
-    let window = init()?;
+    };
+    let window = init(slot)?;
     // SAFETY: standart mesaj döngüsü.
     unsafe {
         ShowWindow(window, SW_SHOW);

@@ -4,6 +4,7 @@ mod controls;
 mod draw;
 mod hooks;
 mod indicator;
+mod instance;
 mod logic;
 mod paths;
 mod snow;

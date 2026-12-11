@@ -34,7 +34,10 @@ WebView ve arayüz kütüphanesi yoktur.
 - Türkçe ve İngilizce arayüz, klavyeyle tam kullanım
 - Boştayken %0 CPU (kar kapalıyken ya da pencere odakta değilken)
 
-Aynı anda yalnızca bir kopya açılır ve DLL'ler yalnızca System32'den yüklenir.
+Program aynı anda iki kez açılabilir (örneğin biri sol, biri sağ tuş için). İkinci kopya **UMTClicker 2**
+adıyla, kendi ayarlarıyla ve **F7** kısayoluyla (basılı tut: yan fare tuşu 2) gelir. 300 CPS sınırı her
+kopya için ayrıdır. İki kopya aynı anda tıklarken fareyi sırayla kullanır; bu yüzden hızları biraz
+düşebilir ve uzun basış süresi kısalır. DLL'ler yalnızca System32'den yüklenir.
 
 Program kendi penceresine tıklamaz. Rastgele aralık üretmez ve hile korumasını aşmaya çalışmaz.
 Birçok çevrim içi oyun otomatik tıklamayı yasaklar; kullanmadan önce oyunun kurallarına bakın.
@@ -91,6 +94,7 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 - Left, right or middle button, at the cursor or a fixed point
 - Per second or per minute input, adjustable duty cycle
 - Frameless dark/light UI with accent colors, snow, always-on-top, sounds and an overlay dot
+- Can be opened twice; the second copy has its own settings and hotkey (F7)
 - Local usage statistics only; Turkish and English; full keyboard control
 - 0% CPU when idle (snow off, or window unfocused)
 - Tells you when a new version is out and what changed (asks GitHub once a day; can be turned off,

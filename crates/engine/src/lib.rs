@@ -26,10 +26,12 @@ struct RawStats {
 
 #[link(name = "acengine", kind = "static")]
 unsafe extern "C" {
-    fn ac_create() -> *mut c_void;
+    fn ac_create(gate: *const u16) -> *mut c_void;
     fn ac_destroy(engine: *mut c_void);
     #[cfg(test)]
     fn ac_physical_button(button: i32, swapped: i32) -> i32;
+    #[cfg(test)]
+    fn ac_is_app_class(name: *const u16) -> i32;
     fn ac_configure(engine: *mut c_void, config: *const RawConfig);
     fn ac_start(engine: *mut c_void);
     fn ac_stop(engine: *mut c_void);
@@ -63,6 +65,21 @@ pub struct Stats {
     pub error: u32,
 }
 
+/// Programın iki kopyası aynı adı kullanır.
+#[cfg(not(test))]
+fn default_gate() -> String {
+    "Local\\UMTClicker.click".into()
+}
+
+/// Sınamalar birbirini ve açık duran programı bekletmesin.
+#[cfg(test)]
+fn default_gate() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("Local\\ac-test-{}-{next}", std::process::id())
+}
+
 pub struct Engine(NonNull<c_void>);
 
 // SAFETY: C++ tarafındaki her işlev atomik değişkenler ve kilit kullanır.
@@ -72,8 +89,14 @@ unsafe impl Sync for Engine {}
 
 impl Engine {
     pub fn new() -> std::io::Result<Self> {
-        // SAFETY: argümansız; başarısızsa boş gösterici döner.
-        NonNull::new(unsafe { ac_create() })
+        Self::with_gate(&default_gate())
+    }
+
+    /// Aynı `gate` adını kullanan motorlar fareye sırayla basar.
+    fn with_gate(gate: &str) -> std::io::Result<Self> {
+        let gate: Vec<u16> = gate.encode_utf16().chain([0]).collect();
+        // SAFETY: sıfır sonlu ad çağrı boyunca yaşıyor; başarısızsa boş gösterici döner.
+        NonNull::new(unsafe { ac_create(gate.as_ptr()) })
             .map(Self)
             .ok_or_else(std::io::Error::last_os_error)
     }
@@ -133,6 +156,13 @@ mod tests {
     use super::*;
     use std::thread::sleep;
     use std::time::{Duration, Instant};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attributes: *const c_void, owned: i32, name: *const u16) -> *mut c_void;
+        fn ReleaseMutex(mutex: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
 
     fn dry(cps: f64) -> Config {
         Config {
@@ -252,5 +282,64 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         engine.stop();
         assert_eq!(engine.stats().sent, 1);
+    }
+
+    fn gate(name: &str) -> String {
+        format!("Local\\ac-test-{}-{name}", std::process::id())
+    }
+
+    #[test]
+    fn waits_while_another_copy_holds_the_mouse() {
+        let name = gate("held");
+        let other = Engine::with_gate(&name).unwrap();
+        other.configure(&Config {
+            duty: 90,
+            ..dry(0.5)
+        });
+        other.start();
+        sleep(Duration::from_millis(100));
+        let engine = Engine::with_gate(&name).unwrap();
+        engine.configure(&dry(20.0));
+        engine.start();
+        sleep(Duration::from_secs(1));
+        // Uzun basışı bekleyen olunca erken bırakılır; bekleyen aç kalmaz.
+        assert!(engine.stats().sent >= 12, "{}", engine.stats().sent);
+        assert!(other.stats().running);
+    }
+
+    #[test]
+    fn never_presses_while_the_gate_is_taken() {
+        let name = gate("taken");
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: sıfır sonlu ad; tutamaç aşağıda kapatılır.
+        let held = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
+        let engine = Engine::with_gate(&name).unwrap();
+        engine.configure(&dry(100.0));
+        engine.start();
+        sleep(Duration::from_millis(200));
+        assert_eq!(engine.stats().sent, 0);
+        engine.stop();
+        sleep(Duration::from_millis(30));
+        assert!(!engine.stats().running, "stop must work while waiting");
+        engine.start();
+        // SAFETY: bu iş parçacığının tuttuğu tutamaç.
+        unsafe {
+            ReleaseMutex(held);
+            CloseHandle(held);
+        }
+        sleep(Duration::from_millis(200));
+        assert!(engine.stats().sent > 5);
+    }
+
+    #[test]
+    fn every_copy_of_the_app_counts_as_its_own_window() {
+        let is_app = |class: &str| {
+            let wide: Vec<u16> = class.encode_utf16().chain([0]).collect();
+            // SAFETY: sıfır sonlu dizge.
+            unsafe { ac_is_app_class(wide.as_ptr()) != 0 }
+        };
+        assert!(is_app("UMTClickerWindow"));
+        assert!(!is_app("UMTClickerWindow2"));
+        assert!(!is_app("Notepad"));
     }
 }

@@ -32,6 +32,8 @@ tr.OptGroup=Program ayarları (sonradan programdan da değiştirebilirsiniz):
 tr.OptSound=Başlat/durdur sesi açık olsun
 tr.OptSnow=Kar efekti açık olsun
 tr.OptIndicator=Tıklarken ekran köşesinde simge gösterilsin
+tr.CloseFirst=UMTClicker açık. Kaldırmadan önce tüm kopyaları kapatın.
+en.CloseFirst=UMTClicker is running. Close every copy before uninstalling.
 tr.OptUpdates=Yeni sürüm çıkınca haber ver (günde bir kez GitHub'a sorulur)
 en.OptGroup=App settings (you can also change them later in the app):
 en.OptSound=Play a sound on start/stop
@@ -68,6 +70,14 @@ var
 function FirstInstall: Boolean;
 begin
   Result := not Upgrading and not FileExists(ExpandConstant('{app}\UMTClicker.exe'));
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := True;
+  // Sessiz kaldırmada sorulmaz; açık kopya varsa vazgeçilir.
+  while Result and CheckForMutexes('UMTClicker.instance,UMTClicker.instance.2') do
+    Result := SuppressibleMsgBox(CustomMessage('CloseFirst'), mbError, MB_OKCANCEL, IDCANCEL) = IDOK;
 end;
 
 function Flag(const Task: String): String;

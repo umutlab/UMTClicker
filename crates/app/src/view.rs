@@ -30,6 +30,8 @@ pub struct View {
     pub editing: Option<(Field, String)>,
     pub field_error: Option<String>,
     pub range: u32,
+    /// İkinci kopya; başlıkta belirtilir.
+    pub second: bool,
 }
 
 /// Son sürüm denetiminin durumu.
@@ -279,7 +281,11 @@ fn title_bar(b: &mut Build, m: &Model<'_>) {
     );
     b.styled(
         Rect::new(220.0, 6.0, 300.0, 32.0),
-        "UMTClicker",
+        if m.view.second {
+            "UMTClicker 2"
+        } else {
+            "UMTClicker"
+        },
         Size::Title,
         Tone::Normal,
         Align::Center,

@@ -16,7 +16,7 @@ use crate::widgets::{
 };
 use ac_core::controller::{Action, Event};
 use ac_core::cps::{CpsError, parse_rate};
-use ac_core::settings::{Lang, Mode, Position, Settings, Unit, load, load_or_seed, save};
+use ac_core::settings::{Mode, Position, Settings, Unit, load, load_or_seed, save};
 use ac_core::stats::{Stats, day_number};
 use ac_core::update::{Release, UpdateState};
 use ac_engine::Engine;
@@ -42,6 +42,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_INPUT_EVENT: u32 = WM_APP + 1;
 const WM_UPDATE: u32 = WM_APP + 2;
+/// Diğer kopya tuşunu kaydetti ya da kapandı. Veri taşımaz.
+const WM_PEER: u32 = WM_APP + 3;
 /// Denetim iş parçacığının sonucu. Mesaj işaretçi taşımaz: başka bir süreç
 /// aynı mesajı gönderse bile bellek okunmaz.
 static FETCHED: Mutex<Option<Option<Option<Release>>>> = Mutex::new(None);
@@ -383,6 +385,19 @@ impl Ui {
 
     fn persist(&mut self) {
         self.save_failed = save(&self.path, &self.settings()).is_err();
+        self.check_shared_key();
+        notify_other_copy(self.window);
+    }
+
+    /// Diğer kopya açıksa ve aynı tuşla başlıyorsa uyarı gösterilir.
+    fn check_shared_key(&mut self) {
+        let shared = other_copy(self.window).is_some()
+            && (self.view.second || self.other_path.exists())
+            && instance::shares_key(&self.settings(), &load(&self.other_path).0);
+        if self.view.shared_key != shared {
+            self.view.shared_key = shared;
+            self.refresh();
+        }
     }
 
     fn set(&mut self, change: impl FnOnce(&mut Settings)) {
@@ -782,25 +797,6 @@ impl Ui {
             }
             hooks::watch(false, self.app.watched());
         }
-        if capturing && self.app.capture().is_none() {
-            self.warn_shared_key();
-        }
-    }
-
-    /// Yeni atanan tuşu diğer kopya da kullanıyorsa söyler.
-    fn warn_shared_key(&mut self) {
-        let other = self.other_path.exists().then(|| load(&self.other_path).0);
-        let settings = self.settings();
-        if other.is_some_and(|other| instance::shares_key(&settings, &other)) {
-            self.view.field_error = Some(
-                match settings.lang {
-                    Lang::Tr => "Diğer UMTClicker kopyası da bu tuşu kullanıyor.",
-                    Lang::En => "The other UMTClicker copy uses this key too.",
-                }
-                .into(),
-            );
-            self.refresh();
-        }
     }
 
     fn timer(&mut self, id: usize) {
@@ -945,6 +941,9 @@ unsafe extern "system" fn window_proc(
                 with_ui(|ui| ui.typed(c));
             }
         }
+        WM_PEER => {
+            with_ui(Ui::check_shared_key);
+        }
         WM_UPDATE => {
             with_ui(Ui::update_fetched);
         }
@@ -961,6 +960,8 @@ unsafe extern "system" fn window_proc(
                     ui.apply(Outcome::default());
                 }
                 ui.update_snow();
+                // Diğer kopyanın tuşu bu arada değişmiş olabilir.
+                ui.check_shared_key();
             });
         }
         WM_SIZE => {
@@ -1140,6 +1141,12 @@ fn init(slot: Slot) -> std::io::Result<HWND> {
     ui.update_pin();
     ui.apply(Outcome::default());
     ui.update_snow();
+    // İkinci kopyanın tuşlarını birincisi de görebilsin.
+    if slot == Slot::Second && !ui.path.exists() {
+        ui.persist();
+        ui.refresh();
+    }
+    ui.check_shared_key();
     // Kendiliğinden denetimi yalnızca ilk kopya yapar; sonuç dosyası ortaktır.
     if slot == Slot::First && settings.check_updates && ui.updates.checked_day != today() {
         ui.check_update();
@@ -1153,6 +1160,36 @@ fn is_app_window(window: HWND) -> bool {
     // SAFETY: arabellek yazılabilir, uzunluğu doğru veriliyor.
     let length = unsafe { GetClassNameW(window, name.as_mut_ptr(), name.len() as i32) };
     String::from_utf16_lossy(&name[..length.max(0) as usize]) == "UMTClickerWindow"
+}
+
+fn other_copy(own: HWND) -> Option<HWND> {
+    let class = wide("UMTClickerWindow");
+    let mut window: HWND = std::ptr::null_mut();
+    loop {
+        // SAFETY: sıfır sonlu sınıf adı; önceki tutamaçtan sonrakini arar.
+        window = unsafe {
+            FindWindowExW(
+                std::ptr::null_mut(),
+                window,
+                class.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        if window.is_null() {
+            return None;
+        }
+        if window != own {
+            return Some(window);
+        }
+    }
+}
+
+/// Alıcı yalnızca uyarıyı yeniden hesaplar; kaydetmediği için döngü olmaz.
+fn notify_other_copy(own: HWND) {
+    if let Some(other) = other_copy(own) {
+        // SAFETY: pencere kapanmışsa çağrı yalnızca başarısız olur.
+        unsafe { PostMessageW(other, WM_PEER, 0, 0) };
+    }
 }
 
 fn show_existing() {
@@ -1186,5 +1223,7 @@ pub fn run() -> std::io::Result<()> {
         }
     }
     shut_down();
+    // Pencere artık yok; diğer kopyadaki uyarı kalkabilir.
+    notify_other_copy(std::ptr::null_mut());
     Ok(())
 }

@@ -1,5 +1,5 @@
 //! Aynı oturumda en fazla iki kopya; ikincisi kendi ayar ve istatistiğiyle çalışır.
-use ac_core::settings::{Binding, Corner, Settings};
+use ac_core::settings::{Binding, Corner, Mode, Settings};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError,
@@ -67,11 +67,14 @@ fn take(name: &str) -> bool {
     false
 }
 
-/// Ortak bir tuş iki kopyayı birlikte başlatır ya da durdurur.
+/// Ortak bir tuş iki kopyayı birlikte başlatır ya da durdurur. Her kipte
+/// yalnızca bir tuş çalışır: aç/kapada kısayol, basılı tutta tutma tuşu.
 pub fn shares_key(one: &Settings, other: &Settings) -> bool {
-    [one.hotkey, one.hold_key]
-        .iter()
-        .any(|key| *key == other.hotkey || *key == other.hold_key)
+    let active = |s: &Settings| match s.mode {
+        Mode::Toggle => s.hotkey,
+        Mode::Hold => s.hold_key,
+    };
+    active(one) == active(other)
 }
 
 /// İkinci kopyanın ilk ayarı: ilkiyle aynı, ama onunla birlikte başlamayacak
@@ -99,7 +102,7 @@ pub fn second_defaults(first: Settings) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ac_core::settings::{load, save};
+    use ac_core::settings::{Mode, load, save};
 
     #[test]
     fn only_two_copies_get_a_slot() {
@@ -165,15 +168,25 @@ mod tests {
     }
 
     #[test]
-    fn warns_when_both_copies_would_use_the_same_key() {
-        let first = Settings::default();
-        let second = second_defaults(first);
-        assert!(!shares_key(&first, &second));
-        let clash = Settings {
-            hold_key: first.hotkey,
-            ..second
+    fn warns_only_for_keys_that_actually_start_a_copy() {
+        let toggle = |hotkey, hold_key| Settings {
+            hotkey,
+            hold_key,
+            ..Settings::default()
         };
-        assert!(shares_key(&first, &clash));
-        assert!(shares_key(&clash, &first));
+        let hold = |hotkey, hold_key| Settings {
+            mode: Mode::Hold,
+            ..toggle(hotkey, hold_key)
+        };
+        let f = |n| Binding::Key(VK_F7 + n);
+        // Aç/kapa kipinde tutma tuşu çalışmaz; ortak olması sorun değildir.
+        let one = toggle(Binding::X2, Binding::X1);
+        let two = toggle(Binding::X1, f(4));
+        assert!(!shares_key(&one, &two));
+        assert!(!shares_key(&two, &one));
+        assert!(shares_key(&one, &toggle(Binding::X2, f(4))));
+        // Basılı tut kipinde yalnızca tutma tuşu sayılır.
+        assert!(shares_key(&two, &hold(f(0), Binding::X1)));
+        assert!(!shares_key(&two, &hold(Binding::X1, f(0))));
     }
 }

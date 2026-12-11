@@ -32,6 +32,8 @@ pub struct View {
     pub range: u32,
     /// İkinci kopya; başlıkta belirtilir.
     pub second: bool,
+    /// Açık olan diğer kopya aynı tuşla başlıyor.
+    pub shared_key: bool,
 }
 
 /// Son sürüm denetiminin durumu.
@@ -331,6 +333,15 @@ fn alert(m: &Model<'_>) -> (String, Tone) {
     if m.save_failed {
         return (
             p("Ayarlar kaydedilemedi.", "Settings could not be saved."),
+            Tone::Danger,
+        );
+    }
+    if m.view.shared_key {
+        return (
+            p(
+                "Diğer UMTClicker kopyası da bu tuşu kullanıyor.",
+                "The other UMTClicker copy uses this key too.",
+            ),
             Tone::Danger,
         );
     }

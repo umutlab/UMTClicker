@@ -144,3 +144,34 @@ fn the_main_window_announces_only_an_offered_release() {
     assert!(!shown(release.as_ref(), false));
     assert!(!shown(None, true));
 }
+
+#[test]
+fn the_shared_key_warning_follows_the_flag() {
+    let stats = Stats::default();
+    let warned = |shared_key| {
+        let view = View {
+            shared_key,
+            ..View::default()
+        };
+        let model = Model {
+            settings: Settings::default(),
+            view: &view,
+            running: false,
+            sent: 0,
+            measured: 0.0,
+            capture: None,
+            notice: None,
+            save_failed: false,
+            stats: &stats,
+            today: 0,
+            release: None,
+            check: Check::Idle,
+        };
+        let scene = scene(&model, &|_| String::new());
+        scene.widgets.iter().any(
+            |w| matches!(&w.kind, Kind::Text { text, .. } if text.starts_with("Diğer UMTClicker")),
+        )
+    };
+    assert!(warned(true));
+    assert!(!warned(false));
+}

@@ -2,6 +2,11 @@
 
 GitHub sürüm açıklamasına ilgili bölümü yapıştırın; program ilk 12 satırı gösterir.
 
+## v0.3.1
+
+- Farklı tuşlar atanmışken çıkan "diğer kopya bu tuşu kullanıyor" uyarısı düzeltildi
+- Tuşlar değiştirildiğinde uyarı kayboluyor
+
 ## v0.3.0
 
 - Program artık aynı anda iki kez açılabiliyor

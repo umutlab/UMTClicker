@@ -1,0 +1,256 @@
+//! C++ tıklama motorunun güvenli Rust sarmalayıcısı.
+use ac_core::settings::Button;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+#[repr(C)]
+struct RawConfig {
+    cps: f64,
+    button: i32,
+    fixed: i32,
+    x: i32,
+    y: i32,
+    hold_vk: i32,
+    dry_run: i32,
+    duty: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawStats {
+    sent: u64,
+    measured_cps: f64,
+    running: i32,
+    error: u32,
+}
+
+#[link(name = "acengine", kind = "static")]
+unsafe extern "C" {
+    fn ac_create() -> *mut c_void;
+    fn ac_destroy(engine: *mut c_void);
+    #[cfg(test)]
+    fn ac_physical_button(button: i32, swapped: i32) -> i32;
+    fn ac_configure(engine: *mut c_void, config: *const RawConfig);
+    fn ac_start(engine: *mut c_void);
+    fn ac_stop(engine: *mut c_void);
+    fn ac_stats(engine: *mut c_void, stats: *mut RawStats);
+    #[cfg(test)]
+    fn ac_next_due(due: i64, interval: i64, now: i64) -> i64;
+    #[cfg(test)]
+    fn ac_hold_ticks(interval: i64, duty: i64) -> i64;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Config {
+    pub cps: f64,
+    pub button: Button,
+    /// Doluysa her tıklamadan önce imleç buraya taşınır.
+    pub fixed: Option<(i32, i32)>,
+    /// 0 değilse bu tuş bırakılınca motor kendiliğinden durur.
+    pub hold_vk: u16,
+    /// Tuşun aralığın yüzde kaçında basılı kalacağı (1-90).
+    pub duty: u8,
+    /// Zamanlamayı ölçmek için: hiçbir girdi gönderilmez.
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stats {
+    pub running: bool,
+    pub sent: u64,
+    pub measured_cps: f64,
+    /// 0 değilse `SendInput` hatasıdır.
+    pub error: u32,
+}
+
+pub struct Engine(NonNull<c_void>);
+
+// SAFETY: C++ tarafındaki her işlev atomik değişkenler ve kilit kullanır.
+unsafe impl Send for Engine {}
+// SAFETY: aynı gerekçe.
+unsafe impl Sync for Engine {}
+
+impl Engine {
+    pub fn new() -> std::io::Result<Self> {
+        // SAFETY: argümansız; başarısızsa boş gösterici döner.
+        NonNull::new(unsafe { ac_create() })
+            .map(Self)
+            .ok_or_else(std::io::Error::last_os_error)
+    }
+
+    pub fn configure(&self, config: &Config) {
+        let (x, y) = config.fixed.unwrap_or_default();
+        let raw = RawConfig {
+            cps: config.cps,
+            button: match config.button {
+                Button::Left => 0,
+                Button::Right => 1,
+                Button::Middle => 2,
+            },
+            fixed: i32::from(config.fixed.is_some()),
+            x,
+            y,
+            hold_vk: i32::from(config.hold_vk),
+            dry_run: i32::from(config.dry_run),
+            duty: i32::from(config.duty),
+        };
+        // SAFETY: tutamaç geçerli, `raw` çağrı boyunca yaşıyor ve kopyalanıyor.
+        unsafe { ac_configure(self.0.as_ptr(), &raw) };
+    }
+
+    pub fn start(&self) {
+        // SAFETY: tutamaç `Drop`a kadar geçerli.
+        unsafe { ac_start(self.0.as_ptr()) };
+    }
+
+    pub fn stop(&self) {
+        // SAFETY: tutamaç `Drop`a kadar geçerli.
+        unsafe { ac_stop(self.0.as_ptr()) };
+    }
+
+    pub fn stats(&self) -> Stats {
+        let mut raw = RawStats::default();
+        // SAFETY: tutamaç geçerli, `raw` yazılabilir.
+        unsafe { ac_stats(self.0.as_ptr(), &mut raw) };
+        Stats {
+            running: raw.running != 0,
+            sent: raw.sent,
+            measured_cps: raw.measured_cps,
+            error: raw.error,
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // SAFETY: bir kez çağrılır; iş parçacığını bekleyip belleği bırakır.
+        unsafe { ac_destroy(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+
+    fn dry(cps: f64) -> Config {
+        Config {
+            cps,
+            button: Button::Left,
+            fixed: None,
+            hold_vk: 0,
+            duty: 10,
+            dry_run: true,
+        }
+    }
+
+    #[test]
+    fn schedule_does_not_drift_or_burst() {
+        // SAFETY: yan etkisiz saf işlevler.
+        unsafe {
+            assert_eq!(ac_next_due(1000, 100, 1050), 1100);
+            // Bir aralıktan fazla gecikme: toplu tıklama yerine yeniden başla.
+            assert_eq!(ac_next_due(1000, 100, 5000), 5000);
+            assert_eq!(ac_hold_ticks(10_000, 10), 1_000);
+            assert_eq!(ac_hold_ticks(10_000_000, 90), 9_000_000);
+        }
+    }
+
+    #[test]
+    fn swapped_mouse_buttons_still_click_the_chosen_one() {
+        // SAFETY: durumsuz saf işlev.
+        let map = |swapped| [0, 1, 2].map(|button| unsafe { ac_physical_button(button, swapped) });
+        assert_eq!(map(0), [0, 1, 2]);
+        assert_eq!(map(1), [1, 0, 2]);
+    }
+
+    #[test]
+    fn keeps_the_requested_rate() {
+        let engine = Engine::new().unwrap();
+        for cps in [18.9, 100.0, 300.0] {
+            engine.configure(&dry(cps));
+            engine.start();
+            let began = Instant::now();
+            sleep(Duration::from_secs(3));
+            let sent = engine.stats().sent;
+            let expected = began.elapsed().as_secs_f64() * cps;
+            engine.stop();
+            let error = (sent as f64 - expected).abs();
+            assert!(error <= expected * 0.02 + 1.0, "{cps}: {sent} / {expected}");
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn stops_promptly_even_at_low_speed() {
+        let engine = Engine::new().unwrap();
+        engine.configure(&dry(0.1));
+        engine.start();
+        sleep(Duration::from_millis(50));
+        assert!(engine.stats().running);
+        engine.stop();
+        sleep(Duration::from_millis(30));
+        let stats = engine.stats();
+        assert!(!stats.running);
+        assert_eq!(stats.sent, 1);
+    }
+
+    #[test]
+    fn stop_releases_a_long_hold_at_once() {
+        let engine = Engine::new().unwrap();
+        engine.configure(&Config {
+            duty: 90,
+            ..dry(0.1)
+        });
+        engine.start();
+        sleep(Duration::from_millis(100));
+        // 9 saniyelik basılı tutma sürüyor. Durdurma onu kesmezse yeni oturum
+        // ilk tıklamasını yapamaz.
+        engine.stop();
+        engine.start();
+        sleep(Duration::from_millis(40));
+        assert_eq!(engine.stats().sent, 1);
+    }
+
+    #[test]
+    fn releasing_the_hold_key_ends_a_long_hold() {
+        let engine = Engine::new().unwrap();
+        engine.configure(&Config {
+            duty: 90,
+            hold_vk: 0x87,
+            ..dry(0.1)
+        });
+        engine.start();
+        sleep(Duration::from_millis(250));
+        let stats = engine.stats();
+        assert!(!stats.running);
+        assert_eq!(stats.sent, 1);
+    }
+
+    #[test]
+    fn stops_itself_when_the_hold_key_is_up() {
+        let engine = Engine::new().unwrap();
+        // F24 test sırasında basılı değildir.
+        engine.configure(&Config {
+            hold_vk: 0x87,
+            ..dry(0.1)
+        });
+        engine.start();
+        sleep(Duration::from_millis(250));
+        assert!(!engine.stats().running);
+    }
+
+    #[test]
+    fn a_click_still_held_is_already_counted() {
+        let engine = Engine::new().unwrap();
+        engine.configure(&Config {
+            duty: 90,
+            ..dry(0.5)
+        });
+        engine.start();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        engine.stop();
+        assert_eq!(engine.stats().sent, 1);
+    }
+}

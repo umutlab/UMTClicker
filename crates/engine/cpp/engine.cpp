@@ -1,0 +1,341 @@
+// Tıklama motoru: kendi iş parçacığı, yüksek çözünürlüklü zamanlayıcı.
+// Boştayken olayda uyur (%0 CPU), çalışırken döngüde dönmez.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <new>
+
+namespace {
+
+constexpr ULONG_PTR kInjectMarker = 0x41434C4B;  // hooks.rs ile aynı olmalı
+constexpr std::int64_t kWatchdogMs = 50;
+constexpr DWORD kButtonDown[] = {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN,
+                                 MOUSEEVENTF_MIDDLEDOWN};
+constexpr DWORD kButtonUp[] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
+
+struct Config {
+    double cps;
+    std::int32_t button;
+    std::int32_t fixed;
+    std::int32_t x;
+    std::int32_t y;
+    std::int32_t hold_vk;
+    std::int32_t dry_run;
+    std::int32_t duty;  // yüzde, 1-90
+};
+
+struct Stats {
+    std::uint64_t sent;
+    double measured_cps;
+    std::int32_t running;
+    std::uint32_t error;
+};
+
+std::int64_t frequency() {
+    static const std::int64_t value = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    return value;
+}
+
+std::int64_t now_ticks() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
+// Mutlak takvim: uyanma gecikmesi birikmez; bir aralıktan fazla gecikirse
+// kaçan tıklamalar topluca gönderilmez.
+std::int64_t next_due(std::int64_t due, std::int64_t interval, std::int64_t now) {
+    const std::int64_t next = due + interval;
+    return now > next + interval ? now : next;
+}
+
+std::int64_t hold_ticks(std::int64_t interval, std::int64_t duty) {
+    return interval * duty / 100;
+}
+
+// SendInput fiziksel tuşu basar: "sol ve sağ tuşu değiştir" açıkken seçilen
+// tıklama için diğer fiziksel tuş gönderilmelidir.
+std::int32_t physical_button(std::int32_t button, bool swapped) {
+    return swapped && button < 2 ? 1 - button : button;
+}
+
+bool is_own_window(POINT point) {
+    const HWND window = WindowFromPoint(point);
+    if (window == nullptr) return false;
+    const HWND root = GetAncestor(window, GA_ROOT);
+    if ((GetWindowLongW(root, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0) return false;
+    DWORD owner = 0;
+    GetWindowThreadProcessId(root, &owner);
+    return owner == GetCurrentProcessId();
+}
+
+class Engine {
+public:
+    Engine() = default;
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    bool open() {
+        wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_ALL_ACCESS);
+        // Windows 10 1803 öncesinde yüksek çözünürlük bayrağı yoktur.
+        if (timer_ == nullptr) timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+        if (wake_ == nullptr || timer_ == nullptr) return false;
+        thread_ = CreateThread(nullptr, 64 * 1024, &Engine::entry, this,
+                               STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        return thread_ != nullptr;
+    }
+
+    ~Engine() {
+        quit_.store(true);
+        want_.store(false);
+        if (thread_ != nullptr) {
+            SetEvent(wake_);
+            WaitForSingleObject(thread_, INFINITE);
+            CloseHandle(thread_);
+        }
+        if (timer_ != nullptr) CloseHandle(timer_);
+        if (wake_ != nullptr) CloseHandle(wake_);
+    }
+
+    void configure(const Config& config) {
+        AcquireSRWLockExclusive(&lock_);
+        config_ = config;
+        ReleaseSRWLockExclusive(&lock_);
+        dirty_.store(true);
+        SetEvent(wake_);
+    }
+
+    void start() {
+        if (want_.load()) return;
+        sent_.store(0);
+        error_.store(0);
+        session_.fetch_add(1);
+        want_.store(true);
+        SetEvent(wake_);
+    }
+
+    void stop() {
+        want_.store(false);
+        SetEvent(wake_);
+    }
+
+    Stats stats() const {
+        const bool running = want_.load();  // motor kendi durunca da `false` olur
+        return {sent_.load(), running ? measured_.load() : 0.0, running ? 1 : 0, error_.load()};
+    }
+
+private:
+    static DWORD WINAPI entry(void* self) {
+        static_cast<Engine*>(self)->loop();
+        return 0;
+    }
+
+    void loop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        while (!quit_.load()) {
+            if (want_.load()) {
+                run(session_.load());
+            } else {
+                // Bırakılamamış tuş varsa (kilit ekranı, UAC) yeniden dene.
+                release_pending();
+                WaitForSingleObject(wake_, pending_up_ != 0 ? 100 : INFINITE);
+            }
+        }
+        release_pending();
+    }
+
+    bool active(std::uint32_t session) const {
+        return want_.load(std::memory_order_relaxed) &&
+               session_.load(std::memory_order_relaxed) == session;
+    }
+
+    Config snapshot() {
+        AcquireSRWLockShared(&lock_);
+        const Config copy = config_;
+        ReleaseSRWLockShared(&lock_);
+        return copy;
+    }
+
+    void run(std::uint32_t session) {
+        const std::int64_t freq = frequency();
+        dirty_.store(false);
+        Config config = snapshot();
+        std::int64_t interval = static_cast<std::int64_t>(static_cast<double>(freq) / config.cps);
+        const std::int64_t started = now_ticks();
+        std::int64_t due = started;
+        std::int64_t window_start = started;
+        std::uint64_t window_count = 0;
+        measured_.store(0.0);
+
+        while (active(session)) {
+            std::int64_t now = now_ticks();
+            if (dirty_.exchange(false)) {
+                config = snapshot();
+                interval = static_cast<std::int64_t>(static_cast<double>(freq) / config.cps);
+                if (due > now + interval) due = now + interval;
+            }
+            const std::int64_t watchdog = freq * kWatchdogMs / 1000;
+            if (released(config, now - started)) {
+                want_.store(false);
+                break;
+            }
+            if (now < due) {
+                const bool watch = config.hold_vk != 0 && due - now > watchdog;
+                wait_until(watch ? now + watchdog : due);
+                continue;
+            }
+            if (!click(config, interval, session, started)) break;
+            if (now - window_start >= freq && window_count > 0) {
+                measured_.store(static_cast<double>(window_count) * static_cast<double>(freq) /
+                                static_cast<double>(now - window_start));
+                window_start = now;
+                window_count = 0;
+            }
+            ++window_count;
+            due = next_due(due, interval, now_ticks());
+        }
+        measured_.store(0.0);
+    }
+
+    // `false`: girdi gönderilemedi, motor durur.
+    bool click(const Config& config, std::int64_t interval, std::uint32_t session,
+               std::int64_t started) {
+        const std::int64_t length = hold_ticks(interval, config.duty);
+        // Basış anında sayılır: durdurma hemen ardından okusa da eksik kalmaz.
+        if (config.dry_run != 0) {
+            sent_.fetch_add(1, std::memory_order_relaxed);
+            hold(config, length, session, started);
+            return true;
+        }
+        POINT point{config.x, config.y};
+        if (config.fixed == 0 && !GetCursorPos(&point)) return true;
+        if (is_own_window(point)) return true;  // Durdur düğmesi erişilebilir kalsın.
+        if (config.fixed != 0 && !SetCursorPos(point.x, point.y)) return fail();
+        const std::int32_t button =
+            physical_button(config.button, GetSystemMetrics(SM_SWAPBUTTON) != 0);
+        if (!send(kButtonDown[button])) return fail();
+        sent_.fetch_add(1, std::memory_order_relaxed);
+        hold(config, length, session, started);
+        // Tuş her durumda bırakılır; basılı kalmamalı.
+        if (!send(kButtonUp[button])) {
+            pending_up_ = kButtonUp[button];
+            return fail();
+        }
+        return true;
+    }
+
+    static bool send(DWORD flags) {
+        INPUT input{};
+        input.type = INPUT_MOUSE;
+        input.mi.dwFlags = flags;
+        input.mi.dwExtraInfo = kInjectMarker;
+        return SendInput(1, &input, sizeof(INPUT)) == 1;
+    }
+
+    void release_pending() {
+        if (pending_up_ != 0 && send(pending_up_)) pending_up_ = 0;
+    }
+
+    // Basılı tutma saniyeler sürebilir: durdurma ve basılı tutma tuşu onu keser,
+    // ayar değişikliği (`wake_`) kesmez.
+    void hold(const Config& config, std::int64_t ticks, std::uint32_t session,
+              std::int64_t started) {
+        const std::int64_t watchdog = frequency() * kWatchdogMs / 1000;
+        const std::int64_t end = now_ticks() + ticks;
+        while (active(session)) {
+            const std::int64_t now = now_ticks();
+            if (now >= end) return;
+            if (released(config, now - started)) return;
+            const std::int64_t step = end - now > watchdog ? now + watchdog : end;
+            wait_until(step);
+        }
+    }
+
+    static bool released(const Config& config, std::int64_t running_for) {
+        return config.hold_vk != 0 && running_for >= frequency() * kWatchdogMs / 1000 &&
+               (GetAsyncKeyState(config.hold_vk) & 0x8000) == 0;
+    }
+
+    bool arm(std::int64_t ticks) {
+        if (ticks <= 0) return false;
+        LARGE_INTEGER due;
+        due.QuadPart = -(ticks * 10'000'000 / frequency());  // 100 ns, göreli
+        return due.QuadPart != 0 && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE);
+    }
+
+    bool fail() {
+        const DWORD code = GetLastError();
+        error_.store(code != 0 ? code : ERROR_ACCESS_DENIED);
+        want_.store(false);
+        return false;
+    }
+
+    // Zaman dolunca ya da `wake_` işaretlenince döner.
+    void wait_until(std::int64_t deadline) {
+        if (!arm(deadline - now_ticks())) return;
+        const HANDLE handles[] = {wake_, timer_};
+        WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    }
+
+    HANDLE wake_ = nullptr;
+    HANDLE timer_ = nullptr;
+    HANDLE thread_ = nullptr;
+    SRWLOCK lock_ = SRWLOCK_INIT;
+    Config config_{10.0, 0, 0, 0, 0, 0, 0, 10};
+    DWORD pending_up_ = 0;  // yalnızca motor iş parçacığı
+    std::atomic<bool> quit_{false};
+    std::atomic<bool> want_{false};
+    std::atomic<bool> dirty_{false};
+    std::atomic<std::uint32_t> session_{0};
+    std::atomic<std::uint32_t> error_{0};
+    std::atomic<std::uint64_t> sent_{0};
+    std::atomic<double> measured_{0.0};
+};
+
+}  // namespace
+
+extern "C" {
+
+void* ac_create() {
+    auto* engine = new (std::nothrow) Engine();
+    if (engine != nullptr && !engine->open()) {
+        delete engine;
+        return nullptr;
+    }
+    return engine;
+}
+
+void ac_destroy(void* engine) { delete static_cast<Engine*>(engine); }
+
+void ac_configure(void* engine, const Config* config) {
+    static_cast<Engine*>(engine)->configure(*config);
+}
+
+void ac_start(void* engine) { static_cast<Engine*>(engine)->start(); }
+
+void ac_stop(void* engine) { static_cast<Engine*>(engine)->stop(); }
+
+void ac_stats(void* engine, Stats* out) { *out = static_cast<const Engine*>(engine)->stats(); }
+
+std::int64_t ac_next_due(std::int64_t due, std::int64_t interval, std::int64_t now) {
+    return next_due(due, interval, now);
+}
+
+std::int32_t ac_physical_button(std::int32_t button, std::int32_t swapped) {
+    return physical_button(button, swapped != 0);
+}
+
+std::int64_t ac_hold_ticks(std::int64_t interval, std::int64_t duty) {
+    return hold_ticks(interval, duty);
+}
+
+}  // extern "C"

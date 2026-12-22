@@ -13,6 +13,15 @@ pub const SETTINGS_SIZE: (f32, f32) = (740.0, 620.0);
 /// Bu yüksekliğin üstü, öğe olmayan yerlerden pencereyi sürükler.
 pub const TITLE_HEIGHT: f32 = 44.0;
 
+/// Ayarlar sayfası çalışma alanına sığmıyorsa ölçeği düşürür; yoksa alttaki
+/// düğmeler ekranın dışında kalırdı.
+pub fn fit_dpi(dpi: u32, work: (i32, i32)) -> u32 {
+    let most = |pixels: i32, units: f32| (pixels as f32 * 96.0 / units) as u32;
+    let fits = most(work.0, SETTINGS_SIZE.0).min(most(work.1, SETTINGS_SIZE.1));
+    // Çalışma alanı okunamadıysa Windows'un ölçeği kullanılır.
+    if fits == 0 { dpi } else { dpi.min(fits) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
@@ -129,8 +138,8 @@ fn notice_text(notice: Notice, lang: Lang) -> String {
     let p = |tr, en| pick(lang, tr, en).to_string();
     match notice {
         Notice::Recovered => p(
-            "Ayar dosyası bozuktu, varsayılanlar yüklendi.",
-            "The settings file was damaged; defaults were loaded.",
+            "Ayar dosyasının okunamayan kısmı varsayılana döndü.",
+            "Unreadable parts of the settings file were reset to defaults.",
         ),
         Notice::HooksFailed => p(
             "Kısayollar kurulamadı, başlatma kapalı.",

@@ -171,6 +171,7 @@ impl Renderer {
         }
     }
 
+    /// Çizim hedefi yitirildiyse aynı karede yeniden kurulup bir kez daha denenir.
     pub fn draw(
         &mut self,
         hwnd: HWND,
@@ -179,6 +180,19 @@ impl Renderer {
         scene: &Scene,
         frame: &Frame<'_>,
     ) {
+        if !self.try_draw(hwnd, pixels, dpi, scene, frame) {
+            self.try_draw(hwnd, pixels, dpi, scene, frame);
+        }
+    }
+
+    fn try_draw(
+        &mut self,
+        hwnd: HWND,
+        pixels: (u32, u32),
+        dpi: f32,
+        scene: &Scene,
+        frame: &Frame<'_>,
+    ) -> bool {
         if self.target.is_none() {
             let size = D2D_SIZE_U {
                 width: pixels.0,
@@ -187,7 +201,7 @@ impl Renderer {
             self.target = self.create_target(hwnd, size, dpi).ok();
         }
         let Some((target, brush)) = &self.target else {
-            return;
+            return false;
         };
         let painter = Painter {
             target,
@@ -218,6 +232,7 @@ impl Renderer {
         if result.is_err() {
             self.target = None;
         }
+        result.is_ok()
     }
 }
 

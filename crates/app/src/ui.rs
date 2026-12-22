@@ -4,7 +4,7 @@ use crate::draw::{Frame, Renderer};
 use crate::hooks::{self, Hooks, RawInput};
 use crate::indicator::Indicator;
 use crate::instance::{self, Slot};
-use crate::logic::{App, CaptureTarget, Outcome, goes_to_field, types_into_ui};
+use crate::logic::{App, CaptureTarget, Outcome, goes_to_field, parse_duty, types_into_ui};
 use crate::paths;
 use crate::snow::Snow;
 use crate::sound::Sounds;
@@ -16,7 +16,7 @@ use crate::widgets::{
 };
 use ac_core::controller::{Action, Event};
 use ac_core::cps::{CpsError, parse_rate};
-use ac_core::settings::{Mode, Position, Settings, Unit, load, load_or_seed, save};
+use ac_core::settings::{Mode, Position, Settings, Unit, load, load_or_seed, locked, save};
 use ac_core::stats::{Stats, day_number};
 use ac_core::update::{Release, UpdateState};
 use ac_engine::Engine;
@@ -42,7 +42,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WM_INPUT_EVENT: u32 = WM_APP + 1;
 const WM_UPDATE: u32 = WM_APP + 2;
-/// Diğer kopya tuşunu kaydetti ya da kapandı. Veri taşımaz.
+/// Diğer kopya bir şey kaydetti ya da kapandı. Veri taşımaz.
 const WM_PEER: u32 = WM_APP + 3;
 /// Denetim iş parçacığının sonucu. Mesaj işaretçi taşımaz: başka bir süreç
 /// aynı mesajı gönderse bile bellek okunmaz.
@@ -63,6 +63,10 @@ struct Ui {
     other_path: PathBuf,
     stats: Stats,
     stats_path: PathBuf,
+    /// Açılışta geçmiş okunamadı: `stats` yalnızca bu çalışmanın oturumlarıdır.
+    stats_partial: bool,
+    /// Açılışta ayar dosyası okunamadı; üstüne yazılmaz.
+    settings_locked: bool,
     started: Option<Instant>,
     snow: Snow,
     sounds: Sounds,
@@ -156,6 +160,11 @@ fn work_area(window: HWND) -> RECT {
         );
         info.rcWork
     }
+}
+
+fn usable_dpi(window: HWND, dpi: u32) -> u32 {
+    let work = work_area(window);
+    view::fit_dpi(dpi, (work.right - work.left, work.bottom - work.top))
 }
 
 fn accepts(field: Field, c: char) -> bool {
@@ -300,8 +309,18 @@ impl Ui {
         if let Some(started) = self.started.take() {
             let millis = started.elapsed().as_millis() as u64;
             self.stats.record(today(), self.engine.stats().sent, millis);
-            // İstatistik kaybı çalışmayı etkilemez; ayar hatası ayrıca gösterilir.
-            let _ = self.stats.save(&self.stats_path);
+            if self.stats_partial
+                && let Ok(mut history) = Stats::load(&self.stats_path)
+            {
+                history.merge(&self.stats);
+                self.stats = history;
+                self.stats_partial = false;
+            }
+            // Geçmiş hâlâ okunamıyorsa üstüne yazılmaz; sonraki oturumda denenir.
+            if !self.stats_partial {
+                // İstatistik kaybı çalışmayı etkilemez; ayar hatası ayrıca gösterilir.
+                let _ = self.stats.save(&self.stats_path);
+            }
         }
     }
 
@@ -373,18 +392,41 @@ impl Ui {
         match result {
             Some(release) => {
                 self.check = Check::Done;
-                self.updates.checked_day = today();
-                self.updates.release = release;
-                // Yazılamazsa yalnızca bir sonraki açılışta yeniden sorulur.
-                let _ = self.updates.save(&self.updates_path);
+                self.change_updates(|u| {
+                    u.checked_day = today();
+                    u.release = release;
+                });
             }
             None => self.check = Check::Failed,
         }
         self.refresh();
     }
 
+    /// Dosya iki kopyanın ortağıdır: önce diğerinin yazdığı okunur, yoksa eski
+    /// bilgi onun üstüne yazılırdı.
+    fn change_updates(&mut self, change: impl FnOnce(&mut UpdateState)) {
+        self.reload_updates();
+        change(&mut self.updates);
+        // Yazılamazsa yalnızca bir sonraki açılışta yeniden sorulur.
+        let _ = self.updates.save(&self.updates_path);
+        notify_other_copy(self.window);
+    }
+
+    fn reload_updates(&mut self) {
+        if self.updates_path.exists() {
+            self.updates = UpdateState::load(&self.updates_path);
+        }
+    }
+
+    /// Diğer kopya ayar ya da güncelleme bilgisi kaydetti.
+    fn peer_changed(&mut self) {
+        self.reload_updates();
+        self.check_shared_key();
+        self.refresh();
+    }
+
     fn persist(&mut self) {
-        self.save_failed = save(&self.path, &self.settings()).is_err();
+        self.save_failed = self.settings_locked || save(&self.path, &self.settings()).is_err();
         self.check_shared_key();
         notify_other_copy(self.window);
     }
@@ -483,9 +525,14 @@ impl Ui {
                     });
                 }
             },
-            Field::Duty => match text.parse::<u8>() {
-                Ok(duty @ 1..=90) => self.set(|s| s.duty = duty),
-                _ => error = Some(p("Görev döngüsü 1-90 arası.", "Duty cycle is 1-90.")),
+            Field::Duty => match parse_duty(text) {
+                Some((duty, clamped)) => {
+                    if clamped {
+                        error = Some(p("En çok %90; 90'a çekildi", "Limited to 90%"));
+                    }
+                    self.set(|s| s.duty = duty);
+                }
+                None => error = Some(p("Görev döngüsü 1-90 arası.", "Duty cycle is 1-90.")),
             },
             Field::Hex => {
                 if text.len() == 6
@@ -593,7 +640,7 @@ impl Ui {
             }
             Id::CheckNow => {
                 // Elle denetleyen atladığı sürümü yeniden görmek ister.
-                self.updates.skipped.clear();
+                self.change_updates(|u| u.skipped.clear());
                 self.check_update();
             }
             Id::Download => {
@@ -603,8 +650,8 @@ impl Ui {
             }
             Id::SkipUpdate => {
                 if let Some(release) = &self.updates.release {
-                    self.updates.skipped = release.tag.clone();
-                    let _ = self.updates.save(&self.updates_path);
+                    let tag = release.tag.clone();
+                    self.change_updates(|u| u.skipped = tag);
                 }
                 self.focus = None;
             }
@@ -942,7 +989,7 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_PEER => {
-            with_ui(Ui::check_shared_key);
+            with_ui(Ui::peer_changed);
         }
         WM_UPDATE => {
             with_ui(Ui::update_fetched);
@@ -970,9 +1017,11 @@ unsafe extern "system" fn window_proc(
         WM_DPICHANGED => {
             // SAFETY: bu mesajda `lparam` önerilen pencere dikdörtgenidir.
             let rect = unsafe { *(lparam as *const RECT) };
+            let mut size = (rect.right - rect.left, rect.bottom - rect.top);
             with_ui(|ui| {
-                ui.dpi = (wparam & 0xFFFF) as u32;
+                ui.dpi = usable_dpi(window, (wparam & 0xFFFF) as u32);
                 ui.renderer.discard();
+                size = ui.pixel_size();
             });
             // SAFETY: kendi penceremiz.
             unsafe {
@@ -981,8 +1030,8 @@ unsafe extern "system" fn window_proc(
                     std::ptr::null_mut(),
                     rect.left,
                     rect.top,
-                    rect.right - rect.left,
-                    rect.bottom - rect.top,
+                    size.0,
+                    size.1,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
@@ -991,6 +1040,9 @@ unsafe extern "system" fn window_proc(
                 ui.refresh();
             });
         }
+        // Tek başına Alt ya da F10 görünmez bir menüye girip sonraki tuşu yutardı.
+        // Alt+Boşluk (`lparam` dolu) pencere menüsünü açmayı sürdürür.
+        WM_SYSCOMMAND if wparam & 0xFFF0 == SC_KEYMENU as usize && lparam == 0 => {}
         WM_CLOSE => {
             // Pencere gizlenmeden dur: son tıklama alttaki pencereye gitmesin.
             shut_down();
@@ -1073,6 +1125,8 @@ fn init(slot: Slot) -> std::io::Result<HWND> {
         Slot::Second if path.exists() => first_settings(&path)?,
         Slot::Second => (instance::second_defaults(first_settings(&base)?.0), false),
     };
+    let settings_locked = locked(&path);
+    let stats = Stats::load(&stats_path);
     let engine = Engine::new()?;
     let renderer = Renderer::new().map_err(|e| std::io::Error::other(e.to_string()))?;
     let window = create_window()?;
@@ -1098,14 +1152,16 @@ fn init(slot: Slot) -> std::io::Result<HWND> {
         },
         path,
         other_path: slot.other().file(&base, ".ini"),
-        stats: Stats::load(&stats_path),
+        stats_partial: stats.is_err(),
+        stats: stats.unwrap_or_default(),
+        settings_locked,
         stats_path,
         started: None,
         snow: Snow::default(),
         sounds: Sounds::new(settings.volume),
         indicator: Indicator::default(),
         // SAFETY: yeni oluşturulan pencere.
-        dpi: unsafe { GetDpiForWindow(window) },
+        dpi: usable_dpi(window, unsafe { GetDpiForWindow(window) }),
         focus: None,
         hover: None,
         pressed: None,

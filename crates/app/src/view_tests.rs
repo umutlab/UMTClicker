@@ -175,3 +175,16 @@ fn the_shared_key_warning_follows_the_flag() {
     assert!(warned(true));
     assert!(!warned(false));
 }
+
+#[test]
+fn the_settings_page_fits_a_small_or_heavily_scaled_screen() {
+    // (Windows ölçeği, çalışma alanı)
+    for (dpi, work) in [(96, (1366, 728)), (120, (1366, 728)), (192, (1920, 1032))] {
+        let used = fit_dpi(dpi, work) as f32 / 96.0;
+        assert!(SETTINGS_SIZE.0 * used <= work.0 as f32, "{dpi}");
+        assert!(SETTINGS_SIZE.1 * used <= work.1 as f32, "{dpi}");
+    }
+    // Sığıyorsa Windows'un ölçeği değişmez.
+    assert_eq!(fit_dpi(144, (2560, 1392)), 144);
+    assert_eq!(fit_dpi(96, (0, 0)), 96);
+}

@@ -2,6 +2,16 @@
 
 GitHub sürüm açıklamasına ilgili bölümü yapıştırın; program ilk 12 satırı gösterir.
 
+## v0.3.2
+
+- Sabit nokta seçerken Alt+Tab'dan sonra kısayol ve Esc yeniden çalışıyor
+- Görev döngüsüne 90'dan büyük yazınca 9'a düşmüyor, 90 oluyor
+- F10 ya da Alt'a basınca sonraki tuş yutulmuyor
+- Ayarlar penceresi küçük ya da yüksek ölçekli ekrana sığıyor
+- Ayar dosyasındaki tek bozuk satır bütün ayarları sıfırlamıyor
+- Okunamayan ayar ve istatistik dosyasının üstüne yazılmıyor
+- Bir kopyada atlanan sürüm diğerinde yeniden çıkmıyor
+
 ## v0.3.1
 
 - Farklı tuşlar atanmışken çıkan "diğer kopya bu tuşu kullanıyor" uyarısı düzeltildi

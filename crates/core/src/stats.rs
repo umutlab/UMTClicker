@@ -105,8 +105,19 @@ impl Stats {
             .collect()
     }
 
-    pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path).map_or_else(|_| Self::default(), |t| Self::parse(&t))
+    /// Dosya yoksa boş; varsa ama okunamıyorsa hata (üstüne yazılmamalı).
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Self::parse(&String::from_utf8_lossy(&bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn merge(&mut self, other: &Stats) {
+        for (day, totals) in &other.days {
+            self.add_day(*day, *totals);
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -176,13 +187,51 @@ mod tests {
     }
 
     #[test]
+    fn one_damaged_byte_does_not_erase_the_history() {
+        let path = std::env::temp_dir().join(format!("ac-stats-byte-{}", std::process::id()));
+        std::fs::write(&path, b"100 5 1000 1\n\xFF\xFE\n101 7 1000 1\n").unwrap();
+        assert_eq!(Stats::load(&path).unwrap().totals(101, 7).clicks, 12);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_file_is_not_an_empty_history() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("ac-stats-lock-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(Stats::load(&path).unwrap(), Stats::default());
+        std::fs::write(&path, "100 5 1000 1\n").unwrap();
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(Stats::load(&path).is_err());
+        drop(held);
+        // Kilit kalkınca bu arada biriken oturum eskisine eklenir.
+        let mut fresh = Stats::default();
+        fresh.record(100, 2, 500);
+        let mut all = Stats::load(&path).unwrap();
+        all.merge(&fresh);
+        assert_eq!(all.totals(100, 1).clicks, 7);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn save_creates_the_missing_folder() {
         let dir = std::env::temp_dir().join(format!("ac-stats-new-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut stats = Stats::default();
         stats.record(100, 3, 500);
         stats.save(&dir.join("stats.txt")).unwrap();
-        assert_eq!(Stats::load(&dir.join("stats.txt")).totals(100, 1).clicks, 3);
+        assert_eq!(
+            Stats::load(&dir.join("stats.txt"))
+                .unwrap()
+                .totals(100, 1)
+                .clicks,
+            3
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

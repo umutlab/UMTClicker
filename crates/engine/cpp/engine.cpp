@@ -112,7 +112,7 @@ public:
 
     ~Engine() {
         quit_.store(true);
-        want_.store(false);
+        wanted_.store(0);
         if (thread_ != nullptr) {
             SetEvent(wake_);
             WaitForSingleObject(thread_, INFINITE);
@@ -127,27 +127,33 @@ public:
     void configure(const Config& config) {
         AcquireSRWLockExclusive(&lock_);
         config_ = config;
+        // Sıfır ya da NaN hız aralığı bozar ve motor beklemeden tıklardı.
+        if (!(config_.cps >= 0.1)) config_.cps = 0.1;
+        if (config_.cps > 300.0) config_.cps = 300.0;
+        if (config_.duty < 1) config_.duty = 1;
+        if (config_.duty > 90) config_.duty = 90;
         ReleaseSRWLockExclusive(&lock_);
         dirty_.store(true);
         SetEvent(wake_);
     }
 
     void start() {
-        if (want_.load()) return;
+        if (wanted_.load() != 0) return;
         sent_.store(0);
         error_.store(0);
-        session_.fetch_add(1);
-        want_.store(true);
+        std::uint32_t session = last_session_.fetch_add(1) + 1;
+        if (session == 0) session = last_session_.fetch_add(1) + 1;
+        wanted_.store(session);
         SetEvent(wake_);
     }
 
     void stop() {
-        want_.store(false);
+        wanted_.store(0);
         SetEvent(wake_);
     }
 
     Stats stats() const {
-        const bool running = want_.load();  // motor kendi durunca da `false` olur
+        const bool running = wanted_.load() != 0;  // motor kendi durunca da `false` olur
         return {sent_.load(), running ? measured_.load() : 0.0, running ? 1 : 0, error_.load()};
     }
 
@@ -160,8 +166,8 @@ private:
     void loop() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         while (!quit_.load()) {
-            if (want_.load()) {
-                run(session_.load());
+            if (const std::uint32_t session = wanted_.load(); session != 0) {
+                run(session);
             } else {
                 // Bırakılamamış tuş varsa (kilit ekranı, UAC) yeniden dene.
                 release_pending();
@@ -172,9 +178,11 @@ private:
     }
 
     bool active(std::uint32_t session) const {
-        return want_.load(std::memory_order_relaxed) &&
-               session_.load(std::memory_order_relaxed) == session;
+        return wanted_.load(std::memory_order_relaxed) == session;
     }
+
+    // Motor yalnızca kendi oturumunu durdurur; bu arada başlatılan yenisi sürer.
+    void finish(std::uint32_t session) { wanted_.compare_exchange_strong(session, 0); }
 
     Config snapshot() {
         AcquireSRWLockShared(&lock_);
@@ -203,7 +211,7 @@ private:
             }
             const std::int64_t watchdog = freq * kWatchdogMs / 1000;
             if (released(config, now - started)) {
-                want_.store(false);
+                finish(session);
                 break;
             }
             if (now < due) {
@@ -254,6 +262,9 @@ private:
     bool press(const Config& config, std::int64_t interval, std::uint32_t session,
                std::int64_t started) {
         const std::int64_t length = hold_ticks(interval, config.duty);
+        // Önceki oturumdan basılı kalan tuş bırakılmadan yenisine basılmaz.
+        release_pending();
+        if (pending_up_ != 0) return fail(session);
         // Basış anında sayılır: durdurma hemen ardından okusa da eksik kalmaz.
         if (config.dry_run != 0) {
             sent_.fetch_add(1, std::memory_order_relaxed);
@@ -263,16 +274,16 @@ private:
         POINT point{config.x, config.y};
         if (config.fixed == 0 && !GetCursorPos(&point)) return true;
         if (is_own_window(point)) return true;  // Durdur düğmesi erişilebilir kalsın.
-        if (config.fixed != 0 && !SetCursorPos(point.x, point.y)) return fail();
+        if (config.fixed != 0 && !SetCursorPos(point.x, point.y)) return fail(session);
         const std::int32_t button =
             physical_button(config.button, GetSystemMetrics(SM_SWAPBUTTON) != 0);
-        if (!send(kButtonDown[button])) return fail();
+        if (!send(kButtonDown[button])) return fail(session);
         sent_.fetch_add(1, std::memory_order_relaxed);
         hold(config, length, session, started);
         // Tuş her durumda bırakılır; basılı kalmamalı.
         if (!send(kButtonUp[button])) {
             pending_up_ = kButtonUp[button];
-            return fail();
+            return fail(session);
         }
         return true;
     }
@@ -318,10 +329,11 @@ private:
         return due.QuadPart != 0 && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE);
     }
 
-    bool fail() {
+    bool fail(std::uint32_t session) {
         const DWORD code = GetLastError();
-        error_.store(code != 0 ? code : ERROR_ACCESS_DENIED);
-        want_.store(false);
+        // Durum "durdu" görünmeden önce hata yazılmış olmalı.
+        if (active(session)) error_.store(code != 0 ? code : ERROR_ACCESS_DENIED);
+        finish(session);
         return false;
     }
 
@@ -342,9 +354,9 @@ private:
     Config config_{10.0, 0, 0, 0, 0, 0, 0, 10};
     DWORD pending_up_ = 0;  // yalnızca motor iş parçacığı
     std::atomic<bool> quit_{false};
-    std::atomic<bool> want_{false};
+    std::atomic<std::uint32_t> wanted_{0};  // istenen oturum; 0: dur
     std::atomic<bool> dirty_{false};
-    std::atomic<std::uint32_t> session_{0};
+    std::atomic<std::uint32_t> last_session_{0};
     std::atomic<std::uint32_t> error_{0};
     std::atomic<std::uint64_t> sent_{0};
     std::atomic<double> measured_{0.0};

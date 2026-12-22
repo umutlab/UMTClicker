@@ -248,3 +248,45 @@ fn a_modifier_held_before_capture_is_not_bound_on_release() {
     assert_eq!(app.capture(), Some(CaptureTarget::Hotkey));
     assert_eq!(app.settings().hotkey, F6);
 }
+
+#[test]
+fn a_point_can_be_picked_after_alt_tab_to_the_target() {
+    let (alt, tab) = (Binding::Key(0xA4), Binding::Key(0x09));
+    for pick in [F6, Binding::Key(VK_ESCAPE)] {
+        let mut app = app();
+        app.start_capture(CaptureTarget::Point);
+        app.input(RawInput::Down(alt), None);
+        app.input(RawInput::Down(tab), None);
+        app.input(RawInput::Up(tab), None);
+        app.input(RawInput::Up(alt), None);
+        app.focus_lost();
+        assert_eq!(app.capture(), Some(CaptureTarget::Point));
+        // Alt bırakıldı: sıradaki tuş artık bileşim sayılmaz.
+        app.input(RawInput::Down(pick), Some((7, 8)));
+        assert_eq!(app.capture(), None, "{pick:?}");
+        let fixed = app.settings().position == Position::Fixed { x: 7, y: 8 };
+        assert_eq!(fixed, pick == F6);
+    }
+}
+
+#[test]
+fn the_reason_for_a_disabled_start_stays_visible() {
+    let mut app = app();
+    app.block();
+    app.change(Settings {
+        duty: 40,
+        ..app.settings()
+    });
+    assert_eq!(app.notice(), Some(Notice::HooksFailed));
+}
+
+#[test]
+fn a_duty_above_the_limit_is_pulled_down_like_the_speed() {
+    assert_eq!(parse_duty("55"), Some((55, false)));
+    assert_eq!(parse_duty("90"), Some((90, false)));
+    // "95" yazılırken geçerli kalan son değer olan 9'a dönülmez.
+    assert_eq!(parse_duty("95"), Some((90, true)));
+    for bad in ["", "0", "00"] {
+        assert_eq!(parse_duty(bad), None, "{bad}");
+    }
+}

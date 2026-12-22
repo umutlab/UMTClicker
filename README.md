@@ -47,7 +47,8 @@ Birçok çevrim içi oyun otomatik tıklamayı yasaklar; kullanmadan önce oyunu
 - **Portable:** `UMTClicker.exe` dosyasını yazılabilir bir klasörden çalıştırın; ayarlar yanındaki
   `UMTClicker.ini`, istatistikler `UMTClicker-stats.txt` dosyasına kaydedilir.
 - **Kurulum:** ayarlar `%APPDATA%\UMTClicker` altında tutulur. Kurulum sihirbazı masaüstü kısayolu, başlat/durdur sesi, kar efekti ve köşe simgesi için sorar; bu seçimler sonradan programdan da değiştirilebilir.
-- Yönetici olarak çalışan oyunlar için programı da yönetici olarak açın.
+- Yönetici olarak çalışan oyunlar için programı da yönetici olarak açın. Bunun için kurulumda "tüm kullanıcılar"
+  seçeneğini kullanın: Program Files'taki dosya, yönetici izni olmadan değiştirilemez.
 - Exe imzasız olduğundan Windows SmartScreen uyarı gösterebilir.
 
 ## Güncelleme bildirimi
@@ -105,7 +106,8 @@ The app never clicks its own window. It does not randomize intervals or try to e
 Many online games forbid auto clickers; check the rules first.
 
 The portable build keeps `UMTClicker.ini` next to the exe; the installed build uses
-`%APPDATA%\UMTClicker`. Run as administrator for games that run as administrator.
+`%APPDATA%\UMTClicker`. Run as administrator for games that run as administrator; in that case
+install for all users, so the file cannot be replaced without administrator rights.
 The exe is unsigned, so SmartScreen may warn.
 
 ## Lisans / License

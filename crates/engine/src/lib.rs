@@ -213,6 +213,19 @@ mod tests {
     }
 
     #[test]
+    fn a_meaningless_speed_does_not_click_without_waiting() {
+        let engine = Engine::new().unwrap();
+        for cps in [0.0, -1.0, f64::NAN] {
+            engine.configure(&dry(cps));
+            engine.start();
+            sleep(Duration::from_millis(100));
+            engine.stop();
+            assert_eq!(engine.stats().sent, 1, "{cps}");
+            sleep(Duration::from_millis(30));
+        }
+    }
+
+    #[test]
     fn stops_promptly_even_at_low_speed() {
         let engine = Engine::new().unwrap();
         engine.configure(&dry(0.1));

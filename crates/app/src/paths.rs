@@ -4,8 +4,13 @@ use std::path::{Path, PathBuf};
 pub const INSTALLED_MARKER: &str = "installed.marker";
 const FILE: &str = "UMTClicker.ini";
 
+fn probe_name() -> String {
+    format!(".write-test-{}", std::process::id())
+}
+
 fn writable(dir: &Path) -> bool {
-    let probe = dir.join(".write-test");
+    // Birlikte açılan iki kopya birbirinin denemesini bozmasın: ad sürece özel.
+    let probe = dir.join(probe_name());
     // Önceden bırakılmış bir bağın hedefi kesilmesin: sil, yeni oluştur.
     let _ = std::fs::remove_file(&probe);
     let ok = std::fs::File::create_new(&probe).is_ok();
@@ -66,7 +71,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let victim = root.join("victim");
         std::fs::write(&victim, "keep").unwrap();
-        std::fs::hard_link(&victim, root.join(".write-test")).unwrap();
+        std::fs::hard_link(&victim, root.join(probe_name())).unwrap();
         assert!(writable(&root));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
         std::fs::remove_dir_all(&root).unwrap();

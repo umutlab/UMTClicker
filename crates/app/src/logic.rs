@@ -80,6 +80,12 @@ pub fn goes_to_field(binding: Binding, editing: Option<Field>) -> bool {
     )
 }
 
+/// Görev döngüsü kutusu: (değer, sınıra çekildi mi). Sıfır ve boş geçersizdir.
+pub fn parse_duty(text: &str) -> Option<(u8, bool)> {
+    let typed: u8 = text.parse().ok().filter(|v| *v > 0)?;
+    Some((typed.min(90), typed > 90))
+}
+
 impl App {
     pub fn new(settings: Settings, recovered: bool) -> Self {
         Self {
@@ -112,7 +118,8 @@ impl App {
     }
 
     pub fn notice(&self) -> Option<Notice> {
-        self.notice
+        // Başlatmanın neden kapalı olduğu her zaman görünür kalır.
+        self.notice.or(self.blocked.then_some(Notice::HooksFailed))
     }
 
     pub fn running(&self) -> bool {
@@ -247,6 +254,11 @@ impl App {
                 return Some(Outcome::default());
             }
             let own_press = self.pressed_modifier == Some(binding) && !self.chorded;
+            if self.pressed_modifier == Some(binding) {
+                // Bileşim bitti; sonraki tuş (ör. Alt+Tab'dan sonra F6) tek başınadır.
+                self.pressed_modifier = None;
+                self.chorded = false;
+            }
             return own_press.then(|| self.finish_capture(target, binding, cursor));
         }
         if !down {

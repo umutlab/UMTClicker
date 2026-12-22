@@ -149,7 +149,10 @@ fn parse_binding(text: &str) -> Option<Binding> {
         "middle" => Some(Binding::Middle),
         "x1" => Some(Binding::X1),
         "x2" => Some(Binding::X2),
-        _ => text.strip_prefix("key:")?.parse().ok().map(Binding::Key),
+        // 0 ve 255 tuş değildir; 4-6 yukarıdaki fare tuşlarının öteki adıdır.
+        _ => ranged(text.strip_prefix("key:")?, 1, 254)
+            .filter(|vk| !matches!(vk, 4..=6))
+            .map(Binding::Key),
     }
 }
 
@@ -313,15 +316,56 @@ pub fn serialize(s: &Settings) -> String {
     )
 }
 
-/// İkinci değer `true` ise dosya bozuktu ve varsayılanlar döndü.
+/// Bozuk dosyadan okunabilen satırlar; gerisi varsayılanda kalır.
+fn salvage(text: &str) -> Settings {
+    let text = text.trim_start_matches('\u{feff}');
+    let pairs = || text.lines().filter_map(|l| l.trim().split_once('='));
+    let mut all = Settings::default();
+    for (key, value) in pairs() {
+        // Okunamayan satır atlanır.
+        let _ = apply_line(&mut all, key, value);
+    }
+    if validate(&all).is_ok() {
+        return all;
+    }
+    // Satırlar birbiriyle çakışıyor: geçerliliği bozan satır alınmaz.
+    // İki tuş yer değiştirmişse tek tek değil birlikte geçerlidir.
+    let keys = Settings {
+        hotkey: all.hotkey,
+        hold_key: all.hold_key,
+        ..Settings::default()
+    };
+    let mut kept = match validate(&keys) {
+        Ok(()) => keys,
+        Err(_) => Settings::default(),
+    };
+    for (key, value) in pairs() {
+        let mut next = kept;
+        if apply_line(&mut next, key, value).is_some() && validate(&next).is_ok() {
+            kept = next;
+        }
+    }
+    kept
+}
+
+/// İkinci değer `true` ise dosyanın okunamayan kısmı varsayılana döndü.
 pub fn load(path: &Path) -> (Settings, bool) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse(&text).map_or((Settings::default(), true), |s| (s, false)),
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            parse(&text).map_or_else(|| (salvage(&text), true), |s| (s, false))
+        }
         Err(e) => (
             Settings::default(),
             e.kind() != std::io::ErrorKind::NotFound,
         ),
     }
+}
+
+/// Dosya var ama okunamıyor (ör. yedekleme programı kilitledi): içindeki sağlam
+/// ayarların üstüne varsayılanlar yazılmamalı.
+pub fn locked(path: &Path) -> bool {
+    std::fs::read(path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
 }
 
 /// Kurulumda yapılan seçimler (`seed`), kayıtlı ayardan yeniyse ya da kayıt
@@ -363,8 +407,17 @@ pub(crate) fn replace_file(path: &Path, contents: &str) -> std::io::Result<()> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     // Yoksa hata verir; asıl denetim `create_new`dadır.
     let _ = std::fs::remove_file(&temp);
-    std::fs::File::create_new(&temp)?.write_all(contents.as_bytes())?;
-    std::fs::rename(&temp, path)
+    let written = std::fs::File::create_new(&temp).and_then(|mut file| {
+        file.write_all(contents.as_bytes())?;
+        // Elektrik kesilirse yeni ad boş bir dosyayı göstermesin.
+        file.sync_all()
+    });
+    let result = written.and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        // Yarım kalan kopya birikmesin; asıl hata döner.
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
@@ -552,6 +605,78 @@ mod tests {
         };
         std::fs::write(&path, serialize(&bad)).unwrap();
         assert_eq!(load(&path), (Settings::default(), true));
+    }
+
+    #[test]
+    fn one_bad_line_does_not_reset_the_other_settings() {
+        let path = temp_file("salvage");
+        let good = "cps=18.9\nlang=en\nhotkey=key:119\n";
+        let expected = parse(good).unwrap();
+        // Bozuk değer: yalnızca o satır varsayılana döner ve uyarılır.
+        std::fs::write(&path, format!("{good}volume=yüksek\n")).unwrap();
+        assert_eq!(load(&path), (expected, true));
+        // Öncekilerle çakışan satır da yalnız kendisi düşer.
+        std::fs::write(&path, format!("{good}hold_key=key:119\n")).unwrap();
+        assert_eq!(load(&path), (expected, true));
+        // Bozuk bir bayt bütün dosyayı okunamaz yapmaz.
+        let mut bytes = good.as_bytes().to_vec();
+        bytes.extend_from_slice(b"theme=\xFF\n");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(load(&path), (expected, true));
+    }
+
+    #[test]
+    fn swapped_keys_survive_a_bad_line() {
+        let path = temp_file("order");
+        std::fs::write(&path, "hotkey=x1\nhold_key=key:117\nvolume=?\n").unwrap();
+        let (s, recovered) = load(&path);
+        assert_eq!((s.hotkey, s.hold_key), (Binding::X1, Binding::Key(VK_F6)));
+        assert!(recovered);
+        // Aralık dışı hız da yer değiştirmiş tuşları götürmez.
+        std::fs::write(&path, "hotkey=x1\nhold_key=key:117\ncps=500\n").unwrap();
+        let s = load(&path).0;
+        assert_eq!((s.hotkey, s.hold_key), (Binding::X1, Binding::Key(VK_F6)));
+        assert_eq!(s.cps, 10.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_told_apart_from_a_missing_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = temp_file("locked");
+        let _ = std::fs::remove_file(&path);
+        assert!(!locked(&path));
+        save(&path, &Settings::default()).unwrap();
+        assert!(!locked(&path));
+        let held = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(locked(&path));
+        drop(held);
+        assert!(!locked(&path));
+    }
+
+    #[test]
+    fn rejects_key_codes_that_cannot_work() {
+        // 0 basılı tutma denetimini kapatırdı; 4-6 fare tuşlarının öteki adıdır.
+        for vk in [0, 4, 5, 6, 255, 40_000] {
+            assert_eq!(parse(&format!("hold_key=key:{vk}")), None, "{vk}");
+        }
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_temporary_file() {
+        let target = temp_file("leftover").with_file_name("target.ini");
+        // Hedef bir klasör olduğundan yeniden adlandırma başarısız olur.
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(save(&target, &Settings::default()).is_err());
+        let left = std::fs::read_dir(target.parent().unwrap()).unwrap();
+        assert!(
+            left.flatten()
+                .all(|f| f.path().extension() != Some("tmp".as_ref()))
+        );
     }
 
     #[test]
